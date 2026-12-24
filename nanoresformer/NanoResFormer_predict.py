@@ -19,7 +19,9 @@ def NanoResFormer_predict(
     OV: int = 80,
     Model: str = 'middle',
     export_images: bool = False,
-    device_pref: str = 'auto'
+    device_pref: str = 'auto',
+    checkpoint_path: Optional[str] = None,
+    class_map_path: Optional[str] = None
 ) -> str:
     """
     Run NanoResFormer inference on signals from sharded NumPy arrays.
@@ -77,7 +79,6 @@ def NanoResFormer_predict(
     window_length = 40000
     n_heads = 2
     n_layers = 1
-    num_classes = 11
     padding = True
 
     batch_size = determine_batch_size(window_length, device_pref)
@@ -94,15 +95,22 @@ def NanoResFormer_predict(
         os.makedirs(images_dir, exist_ok=True)
 
     FullModelClass, model_name, d_model = model_mapping(Model)
-    model_path = os.path.join("models", f"{model_name}.pth")
+    model_path = checkpoint_path or os.path.join("models", f"{model_name}.pth")
 
-    device = select_device(device_pref)
-
-    print(f"Loading model: {model_name}")
-
-    model = FullModelClass(segment_length=window_length, d_model=d_model, n_heads=n_heads,
-                           n_transformer_layers=n_layers, num_classes=num_classes)
-    model = model.to(device)
+    gene_names = [
+        "no gene", "blaSHV", "blaOXA", "aac(3)", "aph(6)-Id", "aph(3'')-Ib",
+        "OqxA", "OqxB", "tetA", "tetD", "fosA"
+    ]
+    resolved_class_map = class_map_path
+    if resolved_class_map is None:
+        model_dir = os.path.dirname(os.path.abspath(model_path))
+        for candidate in (
+            os.path.join(model_dir, "classes.json"),
+            os.path.join(os.path.dirname(model_dir), "classes.json"),
+        ):
+            if os.path.exists(candidate):
+                resolved_class_map = candidate
+                break
     
     # Check if model file exists BEFORE loading
     if not os.path.exists(model_path):
@@ -110,8 +118,32 @@ def NanoResFormer_predict(
             f"Model file not found at {model_path}. "
             "Please ensure the model file is present in the models directory."
         )
-    
-    model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
+    state = torch.load(model_path, map_location="cpu", weights_only=True)
+    payload = state if isinstance(state, dict) and "weights" in state else {}
+    if isinstance(state, dict) and "weights" in state:
+        state = state["weights"]
+    if resolved_class_map is None and isinstance(payload.get("class_map"), dict):
+        gene_names = list(payload["class_map"]["classes"])
+    if resolved_class_map is not None:
+        from nanoresformer.retrain.class_map import load_class_map
+        gene_names = list(load_class_map(resolved_class_map).classes)
+    if payload.get("class_map") is not None and list(payload["class_map"]["classes"]) != gene_names:
+        raise ValueError("checkpoint class map does not match the selected classes.json")
+    num_classes = len(gene_names)
+    device = select_device(device_pref)
+
+    print(f"Loading model: {model_name}")
+    checkpoint_head = next(
+        (v for k, v in state.items() if k.endswith("classifier.weight")),
+        None,
+    )
+    model = FullModelClass(
+        segment_length=window_length, d_model=d_model, n_heads=n_heads,
+        n_transformer_layers=n_layers, num_classes=num_classes,
+    ).to(device)
+    from nanoresformer.retrain.head import load_compatible_state
+    load_compatible_state(model, state)
+    multilabel_checkpoint = payload.get("task_mode") == "multilabel"
     model.eval()
 
     print(f"  - Model file found: {model_path}")
@@ -125,13 +157,9 @@ def NanoResFormer_predict(
 
     results_list: List[Dict[str, Any]] = []
 
-    label_colors = [None, "#e6194B", "#0e3ce4", "#f58231", "#911eb4", "#46f0f0", "#009e15",
-                    "#f032e6", "#bcf60c", "#5E4219", "#008080"]
-    gene_names = [
-        "no gene", "blaSHV", "blaOXA", "aac(3)", "aph(6)-Id", "aph(3'')-Ib",
-        "OqxA", "OqxB", "tetA", "tetD", "fosA"
-    ]
-
+    base_colors = [None, "#e6194B", "#0e3ce4", "#f58231", "#911eb4", "#46f0f0",
+                   "#009e15", "#f032e6", "#bcf60c", "#5E4219", "#008080"]
+    label_colors = (base_colors + ["#7f7f7f"] * max(0, num_classes - len(base_colors)))[:num_classes]
     print("Beginning signal processing and inference...")
 
     processed_signals = 0
@@ -162,17 +190,24 @@ def NanoResFormer_predict(
             batch_tensor = torch.tensor(batch_array, dtype=torch.float32, device=model_device)
             with torch.no_grad():
                 outputs = model(batch_tensor)
-                probs = torch.softmax(outputs, dim=1)
-                preds = outputs.argmax(dim=1).cpu().numpy().tolist()
+                if multilabel_checkpoint:
+                    probs = torch.sigmoid(outputs)
+                    preds = (probs > 0.5).cpu().numpy().tolist()
+                else:
+                    probs = torch.softmax(outputs, dim=1)
+                    preds = outputs.argmax(dim=1).cpu().numpy().tolist()
                 probs_cpu = probs.cpu()
 
             for b_idx in range(len(preds)):
-                klas = int(preds[b_idx])
+                klas = [i for i, active in enumerate(preds[b_idx]) if active] if multilabel_checkpoint else int(preds[b_idx])
                 prob = probs_cpu[b_idx:b_idx+1, :]
                 center = current_centers[b_idx]
                 results.append((center, klas, prob))
 
-        klasifikace = [r[1] for r in results]
+        klasifikace = (
+            [label for r in results for label in r[1]]
+            if multilabel_checkpoint else [r[1] for r in results]
+        )
 
         # map predicted label indices to gene names, exclude 'no gene' (0) unless no other found
         unique_labels = sorted(set(klasifikace))
