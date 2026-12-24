@@ -107,6 +107,64 @@ Same as `predict` but also generates visualization PNGs:
 python -m nanoresformer.cli predict_with_images [OPTIONS] OUTPUT_DIR
 ```
 
+### Retraining on new resistance classes
+
+Retraining keeps the existing inference workflow intact and writes a new checkpoint lineage to its own output directory. Use a labeled CSV (or Parquet manifest) and a frozen reference checkpoint. The supplied chunk-label CSV header is supported:
+
+```csv
+chunk_id,read_id,isolate_id,aac(6')-Ib,aac(6')-Ib-cr,aph(3'),bla_CTX-M,bla_NDM,bla_OXA-23,bla_OXA-48,bla_SHV,bla_TEM,qnrB,rmtA-G,sul1
+```
+
+Each resistance marker column is a binary indicator (`0`/`1`); rows may contain multiple positive marker labels. `read_id` must join to the shard metadata (`index.parquet`) or the CSV must include `file_shard`, `offset`, and `length`. Each row must identify a fixed 40,000-sample signal chunk; for full-read signals, provide `window_start` in the manifest or signal index. Keep all chunks from the same `isolate_id` together during data preparation; the retrainer uses isolate-aware stratification to avoid train/validation/test leakage. The label-column names are appended to the ordered class map in `classes.json`; prior entries are never reordered or removed.
+
+Preview class growth, the freeze schedule, and class counts without writing model artifacts:
+
+```bash
+python -m nanoresformer.cli retrain data/labeled.csv runs/middle-v2 \
+  --reference models/model_MIDDLE.pth --model middle --strategy distill --dry-run
+```
+
+Run retraining after the dry-run passes:
+
+```bash
+python -m nanoresformer.cli retrain data/labeled.csv runs/middle-v2 \
+  --reference models/model_MIDDLE.pth --model middle --strategy distill \
+  --epochs 20 --lr 0.0001 --head-lr 0.001 --lambda-distill 0.5 \
+  --temperature 2 --replay-frac 0.2 --warmup-epochs 2 --seed 1337
+```
+
+The recommended strategy grows the classifier with zero-initialized new rows, freezes old classifier rows during warmup, and combines old-class distillation with replay samples available in the labeled training set. `--strategy lora` uses in-repository low-rank adapters instead of full backbone fine-tuning. Checkpoints are written only after the evaluation gate passes; `--force` explicitly overrides a failed gate and records the failure in the report.
+
+Read `runs/middle-v2/checkpoints/<checkpoint>.evaluation.json` for per-class sensitivity/FPR, old-class deltas, new-class metrics, evaluated sample counts, parent checkpoint SHA-256, and gate status. A failed gate leaves its evaluation/config snapshots for inspection but does not publish a `.pt` checkpoint.
+
+Rollback to any saved checkpoint without deleting later runs:
+
+```bash
+python -m nanoresformer.cli rollback runs/middle-v2 <checkpoint-name-or-hash-prefix>
+```
+
+The rollback command restores `active_checkpoint.pt` and that checkpoint's class map. Inference can use the checkpoint explicitly; class labels are read from its embedded class map or adjacent `classes.json`:
+
+```bash
+python -m nanoresformer.cli predict --index extracted_signals/index.parquet output/ \
+  --checkpoint runs/middle-v2/checkpoints/<checkpoint>.pt
+```
+
+For a later retraining round, use the most recent checkpoint as `--reference` and the same output directory. The class map appends the next new marker columns while preserving existing indices.
+
+| Parameter | Default | Rationale |
+|---|---:|---|
+| `--epochs` | 20 | bounded initial fine-tuning run |
+| `--lr` | `1e-4` | conservative backbone update |
+| `--head-lr` | `1e-3` | 10× backbone rate for new classifier rows |
+| `--lambda-distill` | 0.5 | moderate old-class retention |
+| `--temperature` | 2 | softens teacher probabilities |
+| `--replay-frac` | 0.20 | mixes old examples without displacing most new data |
+| `--warmup-epochs` | 2 | stabilizes new rows before backbone unfreezing |
+| `--min-per-split` | 2 | minimum examples per class in each split; lower only when justified |
+| `--seed` | 1337 | repeatable split, augmentation, and training order |
+| `--strategy` | `distill` | combines old-class distillation and replay; `lora` is the lower-memory alternative |
+
 ### Model variants
 
 | Model | Speed | Accuracy | Use case |
